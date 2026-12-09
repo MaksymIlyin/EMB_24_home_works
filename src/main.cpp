@@ -1,174 +1,183 @@
 #include <cstdint>
 
-#include "esp_err.h"
-#include "esp_log.h"
-
 #include "driver/gpio.h"
 #include "driver/ledc.h"
-
 #include "esp_adc/adc_oneshot.h"
-
+#include "esp_err.h"
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
 namespace {
 
-constexpr char kTag[] = "PWM_CONTROL";
+constexpr const char* kTag = "servo";
 
-// ADC configuration
-constexpr adc_channel_t kChannel = ADC_CHANNEL_3; // GPIO4
-constexpr adc_atten_t kAttenuation = ADC_ATTEN_DB_12;
-constexpr adc_bitwidth_t kBitwidth = ADC_BITWIDTH_12;
+// GPIO
+constexpr gpio_num_t kServoGpio = GPIO_NUM_7;
 
-// GPIO configuration
-constexpr gpio_num_t kLedPin = GPIO_NUM_18;
-constexpr gpio_num_t kMotorPin = GPIO_NUM_17;
+// ADC: GPIO4 = ADC1_CHANNEL_3
+constexpr adc_unit_t kAdcUnit = ADC_UNIT_1;
+constexpr adc_channel_t kPotChannel = ADC_CHANNEL_3;
 
-// PWM configuration
-constexpr ledc_timer_t kPwmTimer = LEDC_TIMER_0;
+// Межі потенціометра для спільного робочого діапазону.
+// За потреби відкоригувати після калібрування.
+constexpr int kPotMinRaw = 500;
+constexpr int kPotMaxRaw = 3500;
 
-constexpr ledc_channel_t kLedChannel = LEDC_CHANNEL_0;
-constexpr ledc_channel_t kMotorChannel = LEDC_CHANNEL_1;
+// Кути сервоприводу
+constexpr int kMinAngle = 0;
+constexpr int kMaxAngle = 180;
 
-constexpr ledc_mode_t kPwmMode = LEDC_LOW_SPEED_MODE;
+// LEDC
+constexpr ledc_mode_t kMode = LEDC_LOW_SPEED_MODE;
+constexpr ledc_timer_t kTimer = LEDC_TIMER_0;
+constexpr ledc_channel_t kChannel = LEDC_CHANNEL_0;
+constexpr ledc_timer_bit_t kResolution = LEDC_TIMER_14_BIT;
 
-constexpr uint32_t kPwmFrequency = 5000;
-constexpr ledc_timer_bit_t kPwmResolution = LEDC_TIMER_12_BIT;
+constexpr uint32_t kFrequencyHz = 50;
+constexpr uint32_t kPeriodUs = 1'000'000U / kFrequencyHz;
+constexpr uint32_t kPeriodTicks = 1U << kResolution;
 
-constexpr uint16_t kMaxDuty = 4095;
+// Імпульси сервоприводу
+constexpr uint32_t kMinPulseUs = 500;
+constexpr uint32_t kMaxPulseUs = 2500;
 
-constexpr TickType_t kPeriodTicks = pdMS_TO_TICKS(100);
+// Період опитування
+constexpr uint32_t kUpdatePeriodMs = 50;
 
-adc_oneshot_unit_handle_t adc = nullptr;
+adc_oneshot_unit_handle_t adcHandle = nullptr;
 
-void initializeAdc()
+// Перетворення мікросекунд у LEDC ticks
+uint32_t pulse_to_ticks(uint32_t pulse_us)
 {
-    adc_oneshot_unit_init_cfg_t unitConfig{};
-    unitConfig.unit_id = ADC_UNIT_1;
-    unitConfig.ulp_mode = ADC_ULP_MODE_DISABLE;
+    return (pulse_us * kPeriodTicks + kPeriodUs / 2U) / kPeriodUs;
+}
+
+// Перетворення кута в імпульс PWM
+uint32_t angle_to_pulse(int angle)
+{
+    if (angle < kMinAngle) angle = kMinAngle;
+    if (angle > kMaxAngle) angle = kMaxAngle;
+
+    return kMinPulseUs +
+        (static_cast<uint32_t>(angle) * (kMaxPulseUs - kMinPulseUs) + 90U) / 180U;
+}
+
+// Ініціалізація сервоприводу
+void init_servo()
+{
+    ledc_timer_config_t timer{};
+    timer.speed_mode = kMode;
+    timer.duty_resolution = kResolution;
+    timer.timer_num = kTimer;
+    timer.freq_hz = kFrequencyHz;
+    timer.clk_cfg = LEDC_USE_APB_CLK;
+
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+    ledc_channel_config_t channel{};
+    channel.gpio_num = kServoGpio;
+    channel.speed_mode = kMode;
+    channel.channel = kChannel;
+    channel.intr_type = LEDC_INTR_DISABLE;
+    channel.timer_sel = kTimer;
+    channel.duty = pulse_to_ticks(1500);
+    channel.hpoint = 0;
+
+    ESP_ERROR_CHECK(ledc_channel_config(&channel));
+}
+
+// Встановлення кута сервоприводу
+void set_angle(int angle)
+{
+    const uint32_t pulse_us = angle_to_pulse(angle);
+    const uint32_t duty = pulse_to_ticks(pulse_us);
 
     ESP_ERROR_CHECK(
-        adc_oneshot_new_unit(&unitConfig, &adc)
+        ledc_set_duty(kMode, kChannel, duty)
+    );
+
+    ESP_ERROR_CHECK(
+        ledc_update_duty(kMode, kChannel)
+    );
+}
+
+// Ініціалізація ADC
+void init_adc()
+{
+    adc_oneshot_unit_init_cfg_t unitConfig{};
+    unitConfig.unit_id = kAdcUnit;
+
+    ESP_ERROR_CHECK(
+        adc_oneshot_new_unit(&unitConfig, &adcHandle)
     );
 
     adc_oneshot_chan_cfg_t channelConfig{};
-    channelConfig.atten = kAttenuation;
-    channelConfig.bitwidth = kBitwidth;
+    channelConfig.bitwidth = ADC_BITWIDTH_12;
+    channelConfig.atten = ADC_ATTEN_DB_12;
 
     ESP_ERROR_CHECK(
         adc_oneshot_config_channel(
-            adc,
-            kChannel,
+            adcHandle,
+            kPotChannel,
             &channelConfig
         )
     );
 }
 
-void initializePwm()
+// Зчитування потенціометра
+int read_potentiometer()
 {
-    // PWM timer
-    ledc_timer_config_t timerConfig{};
-    timerConfig.speed_mode = kPwmMode;
-    timerConfig.timer_num = kPwmTimer;
-    timerConfig.duty_resolution = kPwmResolution;
-    timerConfig.freq_hz = kPwmFrequency;
-    timerConfig.clk_cfg = LEDC_AUTO_CLK;
+    int raw = 0;
 
     ESP_ERROR_CHECK(
-        ledc_timer_config(&timerConfig)
+        adc_oneshot_read(adcHandle, kPotChannel, &raw)
     );
 
-    // LED PWM channel
-    ledc_channel_config_t ledConfig{};
-    ledConfig.gpio_num = kLedPin;
-    ledConfig.speed_mode = kPwmMode;
-    ledConfig.channel = kLedChannel;
-    ledConfig.timer_sel = kPwmTimer;
-    ledConfig.duty = 0;
-    ledConfig.hpoint = 0;
-
-    ESP_ERROR_CHECK(
-        ledc_channel_config(&ledConfig)
-    );
-
-    // Motor PWM channel
-    ledc_channel_config_t motorConfig{};
-    motorConfig.gpio_num = kMotorPin;
-    motorConfig.speed_mode = kPwmMode;
-    motorConfig.channel = kMotorChannel;
-    motorConfig.timer_sel = kPwmTimer;
-    motorConfig.duty = 0;
-    motorConfig.hpoint = 0;
-
-    ESP_ERROR_CHECK(
-        ledc_channel_config(&motorConfig)
-    );
+    return raw;
 }
 
-void setPwmDuty(
-    ledc_channel_t channel,
-    uint16_t duty
-)
+// Перетворення ADC у кут
+int raw_to_angle(int raw)
 {
-    ESP_ERROR_CHECK(
-        ledc_set_duty(
-            kPwmMode,
-            channel,
-            duty
-        )
-    );
+    // Обрізання діапазону потенціометра
+    if (raw < kPotMinRaw) raw = kPotMinRaw;
+    if (raw > kPotMaxRaw) raw = kPotMaxRaw;
 
-    ESP_ERROR_CHECK(
-        ledc_update_duty(
-            kPwmMode,
-            channel
-        )
-    );
+    const int rawRange = kPotMaxRaw - kPotMinRaw;
+
+    if (rawRange <= 0) {
+        return kMinAngle;
+    }
+
+    // Лінійне перетворення 1:1
+    return kMinAngle + ((raw - kPotMinRaw) * (kMaxAngle - kMinAngle) + rawRange / 2) / rawRange;
 }
 
 } // namespace
 
 extern "C" void app_main()
 {
-    initializeAdc();
-    initializePwm();
+    init_servo();
+    init_adc();
 
-    configASSERT(kPeriodTicks > 0);
-
-    TickType_t lastWake = xTaskGetTickCount();
+    ESP_LOGI(kTag, "Servo and potentiometer initialized");
 
     while (true) {
-        int raw = 0;
 
-        const esp_err_t readError =
-            adc_oneshot_read(
-                adc,
-                kChannel,
-                &raw
-            );
+        const int raw = read_potentiometer();
 
-        if (readError == ESP_OK) {
+        const int angle = raw_to_angle(raw);
 
-            // ADC 0..4095 -> PWM 0..4095
-            const uint16_t duty = static_cast<uint16_t>(raw);
+        set_angle(angle);
 
-            // LED brightness
-            setPwmDuty(kLedChannel, duty);
-
-            // Motor speed
-            setPwmDuty(kMotorChannel, duty);
-
-        } else {
-            ESP_LOGE(
-                kTag,
-                "ADC read failed: %s",
-                esp_err_to_name(readError)
-            );
-        }
-
-        vTaskDelayUntil(
-            &lastWake,
-            kPeriodTicks
+        ESP_LOGI(
+            kTag,
+            "ADC: %4d | Angle from left: %3d deg",
+            raw,
+            angle
         );
+
+        vTaskDelay(pdMS_TO_TICKS(kUpdatePeriodMs));
     }
 }
